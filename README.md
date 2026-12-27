@@ -1,230 +1,143 @@
 # FlashReserve
 
-FlashReserve is a Node.js + TypeScript demo for handling flash-sale inventory reservations with strong consistency guarantees under concurrency.
+Ten buyers try to reserve the last item in a flash sale. One should get a hold, nine should see a conflict, and stock should end at zero. FlashReserve implements that rule in PostgreSQL and checks it with concurrent requests against an Express API.
 
-It demonstrates how to reserve stock safely in PostgreSQL, prevent overselling during high contention, expire pending reservations, and restore inventory when payment or checkout fails.
+[Run locally](#run-locally) · [Try the API](#api) · [Reservation service](src/reservations/service.ts) · [Integration tests](tests/integration/reservation.test.ts)
 
-<img width="1888" height="999" alt="image" src="https://github.com/user-attachments/assets/1388b192-99b5-41cd-990c-d347fe74600e" />
-
-## Why this project exists
-
-This project is designed to model a real flash-sale flow without introducing mock-only logic. The main focus is on:
-
-- preventing negative inventory under concurrent requests
-- making reservation writes atomic with PostgreSQL transactions
-- restoring stock when a reservation expires or checkout fails
-- validating the critical path with integration tests against a real database
-
-## Features
-
-- Inventory reservation API with stock validation
-- Conditional SQL update to prevent overselling
-- 15-minute reservation expiry sweep
-- Simulated invoice/payment flow for demo checkout outcomes
-- Browser UI to try the flow without external payment providers
-- PostgreSQL-backed persistence with Drizzle ORM
-- Vitest integration tests for race conditions and rollback scenarios
-
-## Tech stack
-
-- Node.js 22
-- TypeScript
-- Express
-- PostgreSQL
-- Drizzle ORM
-- Vitest
-- ESLint
-- GitHub Actions
+![FlashReserve storefront in Indonesian with a 15-minute hold indicator and a limited-stock product catalog](https://github.com/user-attachments/assets/1388b192-99b5-41cd-990c-d347fe74600e)
 
 ## Architecture
 
+The browser and JSON API share a Node.js service. Express serves the [storefront](public/) and routes requests to the [reservation service](src/reservations/service.ts). Drizzle ORM manages transactions against PostgreSQL, which holds the inventory and reservation records.
+
 ```mermaid
 flowchart LR
-    Browser[Browser UI] -->|HTTP / JSON| API[Express API]
-    API --> Service[Reservation Service]
-    Service --> ORM[Drizzle ORM]
-    ORM --> PG[(PostgreSQL)]
-    API --> Static[Static assets]
-    Static --> Browser
-    CI[GitHub Actions] --> PG
+    Browser[Browser] --> API[Express API]
+    API --> Service[Reservation service]
+    Timer[Expiry timer] --> Service
+    Service --> DB[(PostgreSQL)]
+    Service --> Invoice[Simulated invoice]
 ```
 
-The browser UI is served by the same Express app that exposes the API. Product and reservation state live in PostgreSQL, while the app logic is implemented in TypeScript.
+| Layer | Implementation |
+| --- | --- |
+| HTTP and UI | [Express 5 routes](src/app.ts), TypeScript, HTML, CSS and browser JavaScript |
+| Storage | [Drizzle schema](src/db/schema.ts), node-postgres and [SQL migrations](migrations/) |
+| Background work | [Startup and interval timer](src/server.ts) in the application process |
+| Verification | Vitest, Supertest, ESLint, TypeScript and [GitHub Actions](.github/workflows/ci.yml) |
 
-## Core consistency model
+## How stock stays consistent
 
-The core inventory protection is a conditional update:
+### Reserve
+
+A separate read and write would let two buyers act on the same stock count. The service tests availability as part of the write. This is the parameterized SQL equivalent of the update in the service.
 
 ```sql
 UPDATE products
-SET stock = stock - $quantity
-WHERE id = $product_id AND stock >= $quantity
+SET stock = stock - $1
+WHERE id = $2 AND stock >= $1
 RETURNING id;
 ```
 
-This is the critical concurrency control point. If two requests compete for the last item, only one update succeeds. The losing request is rejected as sold out. The inventory decrement, reservation insert, and invoice simulation happen in one database transaction, so failed invoice processing rolls back the entire operation.
+If no row is returned, the API responds with `409 Conflict`. Otherwise it inserts a pending reservation and issues a simulated invoice within the transaction. An invoice error rolls back the reservation and the stock change. A database constraint also prevents negative stock.
 
-Expired reservations are automatically released by a background sweep and their stock is restored in the same transaction. Failed checkout also restores inventory exactly once.
+### Check out or release
+
+Each hold lasts **15 minutes**. Checkout locks the reservation row with `FOR UPDATE`. Only a pending hold can change state.
+
+| Event | Final status | Inventory |
+| --- | --- | --- |
+| Payment succeeds before expiry | `paid` | The reserved units stay sold. |
+| Payment fails while pending | `failed` | The transaction returns the units. |
+| The timer releases an overdue hold, or a late payment arrives | `expired` | The transaction returns the units. |
+| Checkout is repeated after a final status | Unchanged | No stock movement. The response includes `"changed": false`. |
+
+The server checks for overdue holds at startup and every **15 seconds**. The sweep updates only pending rows, then restores stock for the returned rows in the same transaction. A [partial index](migrations/0002_product_details_and_reservation_status.sql) covers pending expiry times.
+
+## Run locally
+
+Use Node.js 22, npm and an empty PostgreSQL database dedicated to this demo. The CI configuration uses PostgreSQL 16. The checkout endpoint has no authentication and the demo never contacts a real payment provider. Keep it on a trusted local network.
+
+From the repository root on the branch containing the application, install dependencies and create a local configuration if one does not exist.
+
+```sh
+npm ci
+node -e "const fs = require('node:fs'); if (!fs.existsSync('.env')) fs.copyFileSync('.env.example', '.env')"
+```
+
+Edit `.env` before running migrations. The [database configuration](src/db/config.ts) reads `DATABASE_URL` first. Otherwise, set `DB_CONNECTION=pgsql`, `DB_HOST`, `DB_PORT`, `DB_DATABASE`, `DB_USERNAME` and `DB_PASSWORD`. Use local credentials and keep them out of Git. The application defaults to port 3000.
+
+```sh
+npm run db:migrate
+npm run db:seed
+npm run dev
+```
+
+Open [localhost:3000](http://localhost:3000/). Use `npm start` to run without watch mode. The [seed script](scripts/seed.ts) inserts three demo products on a fresh database. Running it again updates titles and prices while preserving stock counts.
+
+### Try the last-item scenario
+
+1. Open the catalog in two browser windows. On a fresh seed, `Headphone Nirkabel` has one unit.
+2. Reserve it in one window. A competing request for the same item should receive `409` while the hold is pending.
+3. Simulate a failed payment. Refresh the catalog to see the unit return. Repeat the checkout request using the same holding ID to see that the stock stays at one.
 
 ## API
 
-### Get products
+Use `Content-Type: application/json` for POST requests. Replace the example IDs with values from the previous response.
 
-```http
-GET /api/products
-```
+### List products
 
-Returns catalog data including product ID, SKU, title, price in IDR, and stock.
+`GET /api/products` returns product IDs, SKUs, titles, prices in Indonesian rupiah and available stock.
 
-### Create reservation
+### Reserve stock
 
 ```http
 POST /api/reservations
 Content-Type: application/json
 
 {
-  "productId": "<uuid>",
+  "productId": "<product UUID>",
   "quantity": 1
 }
 ```
 
-Response:
+| Response | Meaning |
+| --- | --- |
+| `201 Created` | The response includes `holdingId`, `expiresAt` and `invoiceId`. |
+| `400 Bad Request` | A required field is missing, the type is wrong or the quantity is not a positive integer. |
+| `409 Conflict` | The conditional update could not reserve the requested units. |
+| `502 Bad Gateway` | The transaction failed. The tests exercise this by injecting a failing invoice service. |
 
-- `201 Created` when stock is available
-- `409 Conflict` when stock is insufficient
-- `400 Bad Request` for invalid input
-
-Returns a reservation ID and expiry timestamp.
-
-### Checkout reservation
+### Check out
 
 ```http
-POST /api/reservations/:holdingId/checkout
+POST /api/reservations/<holdingId>/checkout
 Content-Type: application/json
 
-{
-  "outcome": "paid"
-}
+{ "outcome": "failed" }
 ```
 
-Supported outcomes:
-
-- `paid`
-- `failed`
-
-If the outcome is `failed`, the reserved stock is restored. Repeated checkout attempts for terminal states do not double-restore inventory.
-
-## Local development
-
-### Prerequisites
-
-- Node.js 22+
-- npm
-- PostgreSQL database available locally or remotely
-
-### 1. Install dependencies
-
-```bash
-npm ci
-```
-
-### 2. Configure environment
-
-Copy the example environment file and update it with your PostgreSQL settings:
-
-```bash
-cp .env.example .env
-```
-
-Then adjust values such as:
-
-```env
-DB_CONNECTION=pgsql
-DB_HOST=localhost
-DB_PORT=5432
-DB_DATABASE=flashreserve
-DB_USERNAME=postgres
-DB_PASSWORD=postgres
-PORT=3000
-```
-
-### 3. Run database migrations and seed
-
-```bash
-npm run db:migrate
-npm run db:seed
-```
-
-### 4. Start the app
-
-```bash
-npm run dev
-```
-
-Open `http://localhost:3000` in the browser.
-
-## Scripts
-
-```bash
-npm run dev         # start the app in watch mode
-npm run start       # start the app normally
-npm run lint        # run ESLint
-npm run typecheck   # run TypeScript checks
-npm run db:migrate  # apply migrations
-npm run db:seed     # add demo products
-npm test            # run tests
-```
+Use `paid` to simulate a successful payment. For a failed payment on a pending hold, the first call returns `{"status":"failed","changed":true}`. A retry returns `{"status":"failed","changed":false}`. An unsupported outcome returns `400` and an unknown holding UUID returns `404`.
 
 ## Testing
 
-The project uses real PostgreSQL-backed integration tests, not mocked database calls.
+Use a **separate, disposable PostgreSQL database**. Set `DATABASE_URL` for the test shell before running both migrations and tests. The suite uses the same configuration as the application and exercises the expiry sweep across pending holds.
 
-```bash
+```sh
+npm run lint
+npm run typecheck
 npm run db:migrate
 npm test -- --run
 ```
 
-The test suite covers:
+The [five integration tests](tests/integration/reservation.test.ts) cover the hold deadline, ten concurrent buyers for one unit, rollback on invoice failure, repeated failed checkout and repeated expiry sweeps. Use `npm test` for interactive development. The [CI workflow](.github/workflows/ci.yml) targets pull requests into `main` and provisions PostgreSQL for the checks.
 
-- happy-path reservation flow
-- last-unit race condition handling
-- invoice failure rollback
-- failed checkout restoration
-- expiry sweep logic
+## Engineering trade-offs
 
-## Project structure
+The conditional update makes PostgreSQL responsible for availability, while the row lock keeps checkout retries consistent. The local invoice stub makes rollback easy to demonstrate. A real payment provider would require handling external side effects independently of database rollback.
 
-```text
-.
-├── src/
-│   ├── app.ts
-│   ├── server.ts
-│   ├── db/
-│   └── reservations/
-├── migrations/
-├── scripts/
-├── public/
-├── tests/
-├── .env.example
-├── package.json
-├── tsconfig.json
-├── vitest.config.ts
-├── eslint.config.js
-├── README.md
-└── .gitignore
-```
+Before shared deployment, add authenticated checkout, reservation ownership checks and a strategy for reconciling payment events. A useful next test would race an expiry sweep against checkout for the same hold.
 
-## CI
+## Intended use
 
-The repository includes a GitHub Actions workflow that runs linting, TypeScript checks, migrations, and tests with PostgreSQL in CI.
-
-## Notes and limitations
-
-- Payment handling is simulated for the demo; no real payment gateway is contacted.
-- The checkout endpoint is intentionally unauthenticated because this is a portfolio/demo project.
-- The expiry sweep runs in the application process and is safe to retry.
-- This implementation intentionally uses PostgreSQL as the source of truth for inventory, without Redis.
-
-## License
-
-This project is intended for learning, demo, and portfolio use.
+This is a portfolio and learning project with simulated payments.
